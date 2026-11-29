@@ -59,19 +59,17 @@ type
     codeHashWritten: bool
     preBalanceKnown: bool
     preNonceKnown: bool
-    preCodeHashKnown: bool
     preBalance: UInt256 ## balance before the transaction, see `preBalanceKnown`
     postBalance: UInt256 ## latest balance written
     preNonce: AccountNonce
     postNonce: AccountNonce
-    preCodeHash: Hash32
-    postCodeHash: Hash32
     preCode: int32 ## position of the code hash before the transaction, -1 while unknown
+    preCodeHash: int32 ## position of the code hash before the transaction, -1 while unknown
     selfDestructed: bool ## created and self-destructed in this transaction
     lastBalanceJournal: int32 ## journal position of the latest balance record
     lastNonceJournal: int32 ## journal position of the latest nonce record
     lastCodeJournal: int32 ## journal position of the latest code record
-    lastCodeHashJournal: int32
+    lastCodeHashJournal: int32 ## journal position of the latest code hash record
 
   StorageEntry = object
     key: SlotKey
@@ -99,7 +97,6 @@ type
     prevWritten: bool
     prev: UInt256 ## previous post value for storage and balance changes
     prevNonce: AccountNonce
-    prevCodeHash: Hash32
 
   # Entries in insertion order with an open addressing index over them, so
   # that an entry can be referred to by its position. Keys live in the entries;
@@ -316,6 +313,16 @@ proc capturePreCode(tracker: BlockAccessListTrackerRef, idx: int32) =
         EMPTY_CODE_HASH
     )
 
+proc capturePreCodeHash(tracker: BlockAccessListTrackerRef, idx: int32) =
+  if tracker.accounts[idx].preCodeHash < 0:
+    tracker.accounts[idx].preCodeHash = int32(tracker.codeHashes.len)
+    tracker.codeHashes.add(
+      if not tracker.ledger.isAccountEmpty(tracker.accounts[idx].address):
+        tracker.ledger.getCodeHash(tracker.accounts[idx].address)
+      else:
+        EMPTY_CODE_HASH
+    )
+
 proc capturePreStorage(tracker: BlockAccessListTrackerRef, idx: int32) =
   if not tracker.storage[idx].preKnown:
     let key = tracker.storage[idx].key
@@ -476,36 +483,22 @@ proc trackCodeChange*(
   )
   e.codeWritten = true
 
-proc trackAdoptCode(
+proc trackAdoptCode*(
     tracker: BlockAccessListTrackerRef,
     address: Address,
-    newCodeHash: Hash32,
-    current: Opt[Hash32],
+    newCodeHash: Hash32
 ) =
   assert tracker.hasPendingCallFrame()
   let idx = tracker.accountEntry(address)
   template e(): untyped =
     tracker.accounts[idx]
 
-  if e.codeHashWritten and e.postCodeHash == newCodeHash:
-    return
-
-  if not e.preCodeHashKnown:
-    e.preCodeHash = current.valueOr(tracker.ledger.getCodeHash(address))
-    e.preCodeHashKnown = true
+  tracker.capturePreCodeHash(idx)
   tracker.recordOnce(
     e.lastCodeHashJournal,
-    JournalEntry(
-      kind: jCodeHash, idx: idx, prevWritten: e.codeHashWritten, prevCodeHash: e.postCodeHash
-    ),
+    JournalEntry(kind: jCodeHash, idx: idx, prevWritten: e.codeHashWritten)
   )
-  e.postCodeHash = newCodeHash
   e.codeHashWritten = true
-
-proc trackAdoptCode*(
-    tracker: BlockAccessListTrackerRef, address: Address, newCodeHash: Hash32
-) =
-  tracker.trackAdoptCode(address, newCodeHash, Opt.none(Hash32))
 
 proc trackInTransactionSelfDestruct*(
     tracker: BlockAccessListTrackerRef, address: Address
@@ -541,7 +534,8 @@ proc normalizeChanges(tracker: BlockAccessListTrackerRef) =
       e.balanceWritten = false
     if e.nonceWritten and e.preNonce == e.postNonce:
       e.nonceWritten = false
-    if e.codeHashWritten and e.preCodeHash == e.postCodeHash:
+    if e.codeHashWritten and
+        tracker.codeHashes[e.preCodeHash] == tracker.ledger.getCodeHash(e.address):
       e.codeHashWritten = false
     if e.codeWritten and
         tracker.codeHashes[e.preCode] == tracker.ledger.getCodeHash(e.address):
@@ -570,7 +564,7 @@ proc recordTransaction(tracker: BlockAccessListTrackerRef) =
     if e.nonceWritten:
       builder[].addNonceChange(index, id, e.postNonce)
     if e.codeHashWritten:
-      builder[].addAdoptCode(index, id, e.postCodeHash)
+      builder[].addAdoptCode(index, id, tracker.ledger.getCodeHash(e.address))
     if e.codeWritten:
       builder[].addCodeChange(index, id, tracker.ledger.getCode(e.address).bytes)
 
@@ -620,7 +614,6 @@ proc undoJournal(tracker: BlockAccessListTrackerRef, journalLen: int32) =
     of jSelfDestruct:
       tracker.accounts[entry.idx].selfDestructed = false
     of jCodeHash:
-      tracker.accounts[entry.idx].postCodeHash = entry.prevCodeHash
       tracker.accounts[entry.idx].codeHashWritten = entry.prevWritten
       tracker.accounts[entry.idx].lastCodeHashJournal = entry.prevLast
   tracker.journal.setLen(int(journalLen))
