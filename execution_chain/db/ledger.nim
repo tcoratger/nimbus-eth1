@@ -1028,6 +1028,13 @@ proc setCode*(ledger: LedgerRef, address: Address, code: seq[byte]) =
 proc adoptCode*(ledger: LedgerRef, address: Address, codeHash: Hash32) =
   let acc = ledger.getAccount(address)
   if acc.statement.codeHash != codeHash:
+    ledger.addJournal JournalEntry(
+      kind: Code,
+      address: address,
+      codeHash: acc.statement.codeHash,
+      code: acc.code,
+      flags: acc.flags,
+    )
     let acc = ledger.makeDirty(address, acc)
     acc.statement.codeHash = codeHash
     acc.flags.incl StatementChanged
@@ -1108,12 +1115,16 @@ proc applyBlockAccessList*(ledger: LedgerRef, bal: BlockAccessList, txCount: int
       acc = ledger.makeDirty(address, acc)
       if balancePos >= 0:
         acc.statement.balance = accChanges.balanceChanges[balancePos].postBalance
-        acc.flags.incl {StatementChanged}
+        acc.flags.incl StatementChanged
       if noncePos >= 0:
         acc.statement.nonce = accChanges.nonceChanges[noncePos].newNonce
-        acc.flags.incl {StatementChanged}
+        acc.flags.incl StatementChanged
       if codePos >= 0:
-        ledger.setCode(address, accChanges.codeChanges[codePos].newCode)
+        if accChanges.codeChanges[codePos].newCodeHash.isSome:
+          acc.statement.codeHash = accChanges.codeChanges[codePos].newCodeHash.value
+          acc.flags.incl StatementChanged
+        else:
+          ledger.setCode(address, accChanges.codeChanges[codePos].newCode)
 
     for slotChanges in accChanges.storageChanges:
       let changePos = slotChanges.changes.findLastWriteBefore(boundary)
